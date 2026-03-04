@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>3D игра на WebGL</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial; }
+        #score {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            font-size: 24px;
+            text-shadow: 2px 2px 2px black;
+            z-index: 100;
+            background: rgba(0,0,0,0.5);
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <div id="score">Счёт: 0</div>
+    <canvas id="game"></canvas>
+
+    <script>
+        const canvas = document.getElementById('game');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        
+        // запрашиваем буфер глубины
+        const gl = canvas.getContext('webgl', { depth: true, antialias: true });
+        if (!gl) {
+            alert('WebGL не поддерживается или не удалось создать контекст с буфером глубины');
+            throw new Error('WebGL initialization failed');
+        }
+
+        // --- ШЕЙДЕРЫ (с разделением матриц) ---
+        const vertexShaderSource = `
+            attribute vec3 pos;
+            uniform mat4 projectionMatrix;
+            uniform mat4 modelMatrix;
+            void main() {
+                gl_Position = projectionMatrix * modelMatrix * vec4(pos, 1.0);
+            }
+        `;
+
+        const fragmentShaderSource = `
+            precision mediump float;
+            uniform vec3 color;
+            void main() {
+                gl_FragColor = vec4(color, 1.0);
+            }
+        `;
+
+        // Универсальная функция компиляции шейдеров с проверкой ошибок
+        function compileShader(gl, source, type) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                console.error('Ошибка компиляции шейдера:', gl.getShaderInfoLog(shader));
+                gl.deleteShader(shader);
+                return null;
+            }
+            return shader;
+        }
+
+        const vs = compileShader(gl, vertexShaderSource, gl.VERTEX_SHADER);
+        const fs = compileShader(gl, fragmentShaderSource, gl.FRAGMENT_SHADER);
+        
+        const program = gl.createProgram();
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+        
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            console.error('Ошибка линковки программы:', gl.getProgramInfoLog(program));
+            throw new Error('Shader program linking failed');
+        }
+        
+        gl.useProgram(program);
+
+        // --- ДАННЫЕ КУБА ---
+        const vertices = new Float32Array([
+            // Координаты вершин куба (размер 1x1x1)
+            -0.5, -0.5, -0.5,
+             0.5, -0.5, -0.5,
+             0.5,  0.5, -0.5,
+            -0.5,  0.5, -0.5,
+            -0.5, -0.5,  0.5,
+             0.5, -0.5,  0.5,
+             0.5,  0.5,  0.5,
+            -0.5,  0.5,  0.5
+        ]);
+
+        const indices = new Uint16Array([
+            // Задняя грань
+            0, 1, 2, 0, 2, 3,
+            // Передняя грань
+            4, 6, 5, 4, 7, 6,
+            // Нижняя грань
+            0, 4, 5, 0, 5, 1,
+            // Верхняя грань
+            3, 2, 6, 3, 6, 7,
+            // Левая грань
+            0, 3, 7, 0, 7, 4,
+            // Правая грань
+            1, 5, 6, 1, 6, 2
+        ]);
+
+        // Настройка буферов
+        const vertexBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+        
+        const posLoc = gl.getAttribLocation(program, 'pos');
+        gl.enableVertexAttribArray(posLoc);
+        gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 0, 0);
+
+        const indexBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+
+        // Получаем локации uniform-переменных
+        const projectionMatrixLoc = gl.getUniformLocation(program, 'projectionMatrix');
+        const modelMatrixLoc = gl.getUniformLocation(program, 'modelMatrix');
+        const colorLoc = gl.getUniformLocation(program, 'color');
+
+        // --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ МАТРИЦ (столбцовый порядок) ---
+        function createPerspectiveMatrix(fov, aspect, near, far) {
+            const f = 1.0 / Math.tan(fov * Math.PI / 360.0);
+            const nf = 1 / (near - far);
+            return new Float32Array([
+                f / aspect, 0, 0, 0,
+                0, f, 0, 0,
+                0, 0, (far + near) * nf, -1,
+                0, 0, (2 * far * near) * nf, 0
+            ]);
+        }
+
+        function createTranslationMatrix(x, y, z) {
+            return new Float32Array([
+                1, 0, 0, 0,
+                0, 1, 0, 0,
+                0, 0, 1, 0,
+                x, y, z, 1
+            ]);
+        }
+
+        // --- ИГРОВЫЕ ОБЪЕКТЫ ---
+        const player = { x: 0, y: 0, z: -3, speed: 0.15 };
+        const enemy = { 
+            x: 2, 
+            y: 0.5, 
+            z: -5,
+            reset: function() {
+                this.x = (Math.random() - 0.5) * 6;
+                this.z = -4 - Math.random() * 4;
+                this.y = 0.3 + Math.random() * 0.7;
+            }
+        };
+        let score = 0;
+        let lastTimestamp = 0;
+        const keys = {};
+
+        // Обработка клавиш
+        window.addEventListener('keydown', e => keys[e.key.toLowerCase()] = true);
+        window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+        window.addEventListener('resize', () => {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            gl.viewport(0, 0, canvas.width, canvas.height);
+        });
+
+        // --- ОТРИСОВКА КУБА ---
+        function drawCube(x, y, z, r, g, b) {
+            // Создаем матрицу модели (трансляция)
+            const modelMatrix = createTranslationMatrix(x, y, z);
+            gl.uniformMatrix4fv(modelMatrixLoc, false, modelMatrix);
+            
+            // Устанавливаем цвет
+            gl.uniform3f(colorLoc, r, g, b);
+            
+            // Рисуем куб
+            gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
+        }
+
+        // --- ГЛАВНЫЙ ЦИКЛ ---
+        function gameLoop(timestamp) {
+            // Вычисляем дельту времени для плавного движения
+            const deltaTime = timestamp - lastTimestamp;
+            lastTimestamp = timestamp;
+            
+            // Движение игрока (WASD + плавность)
+            const moveSpeed = player.speed * (deltaTime / 16); // Нормализация под 60 FPS
+            
+            if (keys['w']) player.z -= moveSpeed;
+            if (keys['s']) player.z += moveSpeed;
+            if (keys['a']) player.x -= moveSpeed;
+            if (keys['d']) player.x += moveSpeed;
+            
+            // Ограничение границ для игрока
+            player.x = Math.max(-4, Math.min(4, player.x));
+            player.z = Math.max(-8, Math.min(-1, player.z));
+
+            // Движение врага (плавное случайное движение)
+            if (timestamp % 1000 < 500) {
+                enemy.x += (Math.random() - 0.5) * 0.05;
+                enemy.z += (Math.random() - 0.5) * 0.05;
+            }
+            
+            // Границы для врага
+            enemy.x = Math.max(-3.5, Math.min(3.5, enemy.x));
+            enemy.z = Math.max(-7.5, Math.min(-2.5, enemy.z));
+            enemy.y = Math.max(0.2, Math.min(1.2, enemy.y));
+
+            // Проверка столкновения (сферическое приближение)
+            const dx = player.x - enemy.x;
+            const dy = player.y - enemy.y;
+            const dz = player.z - enemy.z;
+            const distance = Math.sqrt(dx*dx + dy*dy + dz*dz);
+            
+            if (distance < 0.9) { // Радиус куба ~0.866, добавляем запас
+                score++;
+                document.getElementById('score').textContent = `Счёт: ${score}`;
+                enemy.reset();
+            }
+
+            // Очистка буферов (ВАЖНО: добавлен буфер глубины)
+            gl.clearColor(0.05, 0.05, 0.15, 1.0);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            
+            // Включаем тест глубины
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LEQUAL);
+
+            // Создаем проекционную матрицу (одну на кадр)
+            const aspect = canvas.width / canvas.height;
+            const projectionMatrix = createPerspectiveMatrix(60, aspect, 0.1, 100.0);
+            gl.uniformMatrix4fv(projectionMatrixLoc, false, projectionMatrix);
+
+            // Отрисовка объектов
+            drawCube(player.x, player.y, player.z, 1.0, 0.3, 0.3);  // Игрок (красный)
+            drawCube(enemy.x, enemy.y, enemy.z, 0.2, 0.6, 1.0);    // Враг (синий)
+            
+            // Пол (несколько плиток для визуального ориентира)
+            const floorY = -1.0;
+            const floorColors = [
+                {x: 0, z: -5, c: [0.2, 0.2, 0.2]},
+                {x: 2, z: -4, c: [0.25, 0.25, 0.25]},
+                {x: -2, z: -6, c: [0.25, 0.25, 0.25]},
+                {x: 3, z: -7, c: [0.18, 0.18, 0.18]},
+                {x: -3, z: -3, c: [0.18, 0.18, 0.18]}
+            ];
+            
+            floorColors.forEach(tile => {
+                drawCube(tile.x, floorY, tile.z, tile.c[0], tile.c[1], tile.c[2]);
+            });
+
+            requestAnimationFrame(gameLoop);
+        }
+
+        // Запуск игры
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        enemy.reset(); // Инициализация позиции врага
+        requestAnimationFrame(gameLoop);
+    </script>
+</body>
+</html>
